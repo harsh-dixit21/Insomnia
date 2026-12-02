@@ -2,18 +2,13 @@ import {neon} from '@neondatabase/serverless';
 import {randomBytes,randomUUID,createHash,scrypt,timingSafeEqual} from 'node:crypto';
 import {promisify} from 'node:util';
 import {emptyWorkspace,validateWorkspace,dashboardInsights} from '../src/lib/workspace-data.ts';
+import {readCloudJson} from './request-body.mjs';
 const derive=promisify(scrypt), hash=value=>createHash('sha256').update(value).digest('hex');
 let schema;
 export default async function cloud(req,res){
  const json=(status,data)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data));};
  const fail=(status,message)=>{throw Object.assign(new Error(message),{status});};
  try{
-  const sql=neon(process.env.DATABASE_URL);
-  schema??=sql.transaction(`CREATE TABLE IF NOT EXISTS cloud_users(id text PRIMARY KEY,email text UNIQUE NOT NULL,name text NOT NULL,password_hash text NOT NULL);
-CREATE TABLE IF NOT EXISTS cloud_sessions(token_hash text PRIMARY KEY,user_id text REFERENCES cloud_users(id),csrf text NOT NULL,expires_at bigint NOT NULL);
-CREATE TABLE IF NOT EXISTS cloud_workspaces(user_id text PRIMARY KEY REFERENCES cloud_users(id),state_json text NOT NULL,revision integer NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS cloud_attempts(key text PRIMARY KEY,count integer NOT NULL,until_at bigint NOT NULL);`.split(';').filter(q=>q.trim()).map(q=>sql.query(q))).catch(e=>{schema=undefined;throw e;});
-  await schema;
   const url=new URL(req.url,'https://insomnia-iomete.vercel.app');
   const path='/api/'+(url.searchParams.get('__path')||url.pathname.replace(/^\/api\//,''));
   const mutation=!['GET','HEAD','OPTIONS'].includes(req.method);
@@ -23,13 +18,13 @@ CREATE TABLE IF NOT EXISTS cloud_attempts(key text PRIMARY KEY,count integer NOT
    if(origin&&origin!==expected)fail(403,'Cross-origin requests are not allowed.');
    if(req.headers['x-insomnia-request']!=='1')fail(403,'Missing application request header.');
   }
-  let body={};
-  if(mutation){
-   if(!req.headers['content-type']?.startsWith('application/json'))fail(415,'Use application/json.');
-   if(req.body!==undefined)body=typeof req.body==='string'?JSON.parse(req.body):Buffer.isBuffer(req.body)?JSON.parse(req.body.toString()):req.body;
-   else{let raw='';for await(const chunk of req){raw+=chunk;if(raw.length>5000000)fail(413,'Request too large.');}body=JSON.parse(raw||'{}');}
-   if(!body||typeof body!=='object'||Array.isArray(body))fail(400,'Invalid JSON body.');
-  }
+  const body=mutation?await readCloudJson(req):{};
+  const sql=neon(process.env.DATABASE_URL);
+  schema??=sql.transaction(`CREATE TABLE IF NOT EXISTS cloud_users(id text PRIMARY KEY,email text UNIQUE NOT NULL,name text NOT NULL,password_hash text NOT NULL);
+CREATE TABLE IF NOT EXISTS cloud_sessions(token_hash text PRIMARY KEY,user_id text REFERENCES cloud_users(id),csrf text NOT NULL,expires_at bigint NOT NULL);
+CREATE TABLE IF NOT EXISTS cloud_workspaces(user_id text PRIMARY KEY REFERENCES cloud_users(id),state_json text NOT NULL,revision integer NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS cloud_attempts(key text PRIMARY KEY,count integer NOT NULL,until_at bigint NOT NULL);`.split(';').filter(q=>q.trim()).map(q=>sql.query(q))).catch(e=>{schema=undefined;throw e;});
+  await schema;
   const token=req.headers.cookie?.split(';').map(v=>v.trim()).find(v=>v.startsWith('insomnia_session='))?.split('=')[1];
   let session;
   if(token&&/^[a-f0-9]{64}$/.test(token))session=(await sql`SELECT u.*,s.csrf,s.token_hash FROM cloud_sessions s JOIN cloud_users u ON u.id=s.user_id WHERE s.token_hash=${hash(token)} AND s.expires_at>${Date.now()}`)[0];
